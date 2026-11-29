@@ -28,6 +28,39 @@ async function start() {
 start()
 ```
 
+### Options
+
+- `wallet` (required): an instance of minimal-slp-wallet.
+- `ipfsGateway` (optional): alternative IPFS gateway URL.
+- `feeRateSatPerByte` (optional, default `1`): mining fee rate for the Pin Claim
+  transaction, in sats per byte of the signed transaction size. Must be a
+  finite number `>= 0`. See "Claim transaction fee rate" below.
+
+## Claim transaction fee rate
+
+The Pin Claim transaction pays a mining fee of `max(ceil(size × rate), 500)`
+sats, where `size` is the serialized size of the signed transaction (it depends
+on the CID, the filename, and the DER signature). The rate defaults to 1
+sat/byte, which is the rate this library has always used. The 500-sat floor is a
+regression guard: a claim never pays less than the old hard-coded fee.
+
+During BCH congestion, 1 sat/byte can be too low and the claim can be orphaned
+as an under-priced transaction. Operators can raise the rate through the
+constructor, with no deploy needed:
+
+```javascript
+// E.g. read it from a service-level env var.
+const feeRateSatPerByte = Number(process.env.FEE_RATE_SAT_PER_BYTE || 1)
+
+const psffpp = new PSFFPP({ wallet, feeRateSatPerByte })
+```
+
+The rate is deterministic and offline: the library never calls a fee oracle or
+any other network service to pick a fee. The operator decides the rate. An
+invalid rate (a string, a negative number, `NaN`, or `Infinity`) throws at
+construction instead of silently quoting a bad fee. A rate of `0` is accepted,
+but the 500-sat floor still applies, so it can not produce an unrelayable claim.
+
 ## Get the Write Price (PSF token burn — DEPRECATED)
 
 **Deprecated:** PSF-token pricing is not used by PS010 v2.0.0. See

@@ -26,16 +26,27 @@ const MIN_CHARGE_BYTES = 100000
 // paid, so the minimum charge is always at least this many satoshis.
 const DUST_SATS = 546
 
-// Mining fee for the Pin Claim TX: 1 sat/byte of the signed transaction size.
-// The size is not known until the OP_RETURN (which carries the filename) and
-// the signature are serialized, so the fee is derived from the built TX.
+// Default mining fee rate for the Pin Claim TX: 1 sat/byte of the signed
+// transaction size. The size is not known until the OP_RETURN (which carries
+// the filename) and the signature are serialized, so the fee is derived from
+// the built TX. Operators can override this rate through the constructor's
+// `feeRateSatPerByte` option (e.g. during BCH fee spikes, so that claims are
+// not orphaned as under-priced transactions).
 const CLAIM_FEE_SATS_PER_BYTE = 1
 
 // Fee floor for the Pin Claim TX, in sats. This is the hard-coded fee this
 // library shipped before the fee was size-derived, so keeping it as a floor
 // guarantees that no claim ever pays less than it used to (regression guard),
-// even for a tiny claim whose 1 sat/byte size comes in under 500 bytes.
+// even for a tiny claim whose size × rate comes in under 500 sats.
 const CLAIM_FEE_FLOOR_SATS = 500
+
+// Bytes added to the measured TX size when the loop is on its last permitted
+// rebuild. The TX layout is fixed, but the DER-encoded ECDSA signature varies
+// by 1-2 bytes with the signed message (a new fee changes the change output,
+// hence the sighash, hence the signature). Padding the final rebuild by the
+// maximum signature variance guarantees that the TX which is actually
+// broadcast covers the configured rate, without letting the loop run away.
+const CLAIM_FEE_SIG_SIZE_MARGIN_BYTES = 2
 
 const PSF_HARDCODE_WRITE_PRICE = 0.03570889
 const WRITE_PRICE_ADDR = 'bitcoincash:qrwe6kxhvu47ve6jvgrf2d93w0q38av7s5xm9xfehr'
@@ -51,6 +62,18 @@ const PSF_HARDCODE_WRITE_PRICE_HISTORY = [
 ]
 
 class PSFFPP {
+  // Instantiate the library.
+  //
+  // localConfig:
+  // - wallet:             (required) instance of minimal-slp-wallet.
+  // - ipfsGateway:        (optional) alternative IPFS gateway URL.
+  // - feeRateSatPerByte:  (optional) mining fee rate for the Pin Claim TX, in
+  //                       sats per byte of the signed transaction size.
+  //                       Defaults to 1. Must be a finite number >= 0. Raise it
+  //                       during BCH congestion so claims are not orphaned as
+  //                       under-priced transactions. The CLAIM_FEE_FLOOR_SATS
+  //                       (500 sats) floor always applies, so a rate of 0 can
+  //                       never produce an unrelayable claim.
   constructor (localConfig = {}) {
     // Dependency Injection
     this.wallet = localConfig.wallet
@@ -62,6 +85,22 @@ class PSFFPP {
     this.ipfsGateway = localConfig.ipfsGateway
     if (!this.ipfsGateway) {
       this.ipfsGateway = 'https://free-bch.fullstack.cash'
+    }
+
+    // Optional, operator-configurable mining fee rate for the Pin Claim TX,
+    // in sats per byte of signed TX size. This is deterministic and offline:
+    // there is no fee oracle or network call. The operator (or a service-level
+    // env var such as FEE_RATE_SAT_PER_BYTE) sets the rate, and raising it
+    // needs no deploy. Validation: a finite number >= 0. Anything else
+    // (string, negative, NaN, Infinity) is a configuration bug, so throw
+    // rather than silently quoting a bad fee.
+    this.feeRateSatPerByte = localConfig.feeRateSatPerByte === undefined
+      ? CLAIM_FEE_SATS_PER_BYTE
+      : localConfig.feeRateSatPerByte
+    if (typeof this.feeRateSatPerByte !== 'number' ||
+      !Number.isFinite(this.feeRateSatPerByte) ||
+      this.feeRateSatPerByte < 0) {
+      throw new Error('feeRateSatPerByte must be a finite number >= 0')
     }
 
     // Encapsulate dependencies
@@ -143,15 +182,21 @@ class PSFFPP {
   }
 
   // Given the serialized size of the signed claim TX in bytes, return the
-  // mining fee in sats: 1 sat/byte, never less than CLAIM_FEE_FLOOR_SATS.
-  // Exposed as a method so the fee rule can be unit tested directly.
-  _claimTxFee (txSizeBytes) {
+  // mining fee in sats: size × rate, never less than CLAIM_FEE_FLOOR_SATS.
+  //
+  // The rate defaults to the instance's configured feeRateSatPerByte, but it is
+  // accepted as a parameter so the fee rule stays pure and unit testable
+  // (mirroring how requiredSatsBCH() takes satsPerMb).
+  _claimTxFee (txSizeBytes, rate = this.feeRateSatPerByte) {
     if (typeof txSizeBytes !== 'number' || !Number.isFinite(txSizeBytes) || txSizeBytes < 0) {
       throw new Error('_claimTxFee() txSizeBytes must be a finite number >= 0')
     }
+    if (typeof rate !== 'number' || !Number.isFinite(rate) || rate < 0) {
+      throw new Error('_claimTxFee() rate must be a finite number >= 0')
+    }
 
     return Math.max(
-      Math.ceil(txSizeBytes * CLAIM_FEE_SATS_PER_BYTE),
+      Math.ceil(txSizeBytes * rate),
       CLAIM_FEE_FLOOR_SATS
     )
   }
@@ -218,13 +263,16 @@ class PSFFPP {
     utxos = utxos.bchUtxos
     const utxo = bchjs.Utxo.findBiggestUtxo(utxos)
 
-    // Derive the fee from the actual size of the signed TX, at 1 sat/byte. The
-    // size depends on the OP_RETURN (i.e. the filename length) and the DER
-    // signature, so it is measured from a first build with the floor fee and
-    // then re-applied. Signing is deterministic (RFC 6979), so the size is
-    // stable and two passes are enough; the loop is only a safety net for the
-    // 1-2 byte DER variance. The fee only ever grows, and the loop only exits
-    // once the TX that would be broadcast already covers 1 sat/byte.
+    // Derive the fee from the actual size of the signed TX at the configured
+    // rate (this.feeRateSatPerByte). The size depends on the OP_RETURN (i.e.
+    // the filename length) and the DER signature, so it is measured from a
+    // first build with the floor fee and then re-applied. Signing is
+    // deterministic (RFC 6979) but the signature can change length by 1-2
+    // bytes when the fee (and therefore the change output) changes. The fee
+    // only ever grows, and the loop only exits once the TX that would be
+    // broadcast already covers the configured rate. On the last permitted
+    // rebuild the measured size is padded by the maximum signature variance,
+    // so a high rate can not leave the loop one byte short.
     let fee = CLAIM_FEE_FLOOR_SATS
     let tx
     for (let i = 0; i < 3; i++) {
@@ -232,7 +280,17 @@ class PSFFPP {
 
       const measuredFee = this._claimTxFee(tx.byteLength())
       if (measuredFee <= fee) break
-      fee = measuredFee
+
+      fee = i === 1
+        ? this._claimTxFee(tx.byteLength() + CLAIM_FEE_SIG_SIZE_MARGIN_BYTES)
+        : measuredFee
+    }
+
+    // Safety net: never broadcast a claim that does not cover the configured
+    // rate. The loop above converges in two passes for a stable signature
+    // size; this only fires if the signed size outgrew the permitted rebuilds.
+    if (this._claimTxFee(tx.byteLength()) > fee) {
+      throw new Error('Unable to converge on a claim TX fee that covers the configured fee rate.')
     }
 
     // output rawhex
