@@ -169,6 +169,102 @@ describe('#BCH-claim-builder', () => {
     })
   })
 
+  describe('#_claimTxFee', () => {
+    it('should apply the 500-sat fee floor to small transactions', () => {
+      // The pre-existing hard-coded fee (500 sats) is the floor, so this change
+      // can never make a claim cheaper than it used to be.
+      assert.equal(uut._claimTxFee(0), 500)
+      assert.equal(uut._claimTxFee(250), 500)
+      assert.equal(uut._claimTxFee(500), 500)
+    })
+
+    it('should charge 1 sat/byte above the floor', () => {
+      assert.equal(uut._claimTxFee(501), 501)
+      assert.equal(uut._claimTxFee(1234), 1234)
+      assert.equal(uut._claimTxFee(2000), 2000)
+    })
+
+    it('should round up a fractional size', () => {
+      assert.equal(uut._claimTxFee(1234.2), 1235)
+    })
+
+    it('should throw on an unusable size', () => {
+      try {
+        uut._claimTxFee('500')
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'txSizeBytes must be a finite number')
+      }
+    })
+  })
+
+  describe('#_broadcastClaim fee', () => {
+    const UTXO_VALUE = 100000
+
+    // Record every TX built by _broadcastClaim(), so the fee can be read off
+    // the broadcast transaction (change value = utxo value - fee) without any
+    // network calls. Each build is a real signed transaction.
+    const recordBuiltTxs = () => {
+      const RealTransactionBuilder = wallet.bchjs.TransactionBuilder
+      const builtTxs = []
+
+      class RecordingTransactionBuilder extends RealTransactionBuilder {
+        build () {
+          const tx = super.build()
+          builtTxs.push(tx)
+          return tx
+        }
+      }
+
+      wallet.bchjs.TransactionBuilder = RecordingTransactionBuilder
+
+      return builtTxs
+    }
+
+    const feeOf = (tx) => UTXO_VALUE - tx.outs[1].value
+
+    it('should derive the fee from the signed TX size at 1 sat/byte', async () => {
+      const builtTxs = recordBuiltTxs()
+
+      await uut.createPinClaimBCH({ cid: CID, filename: FILENAME, paymentTxid: PAYMENT_TXID })
+
+      // The last build is the one whose hex was broadcast.
+      const tx = builtTxs[builtTxs.length - 1]
+      const fee = feeOf(tx)
+
+      assert.isAtLeast(fee, tx.byteLength(), 'fee must cover at least 1 sat/byte')
+      assert.isAtLeast(fee, 500, 'fee must never drop below the old hard-coded fee')
+
+      // A short filename keeps the claim under 500 bytes, so the floor applies.
+      assert.equal(fee, uut._claimTxFee(tx.byteLength()))
+      assert.equal(fee, 500)
+    })
+
+    it('should charge a bigger fee for a long filename', async () => {
+      const builtTxs = recordBuiltTxs()
+
+      await uut.createPinClaimBCH({ cid: CID, filename: FILENAME, paymentTxid: PAYMENT_TXID })
+      const shortTx = builtTxs[builtTxs.length - 1]
+      const shortFee = feeOf(shortTx)
+
+      builtTxs.length = 0
+
+      // A long filename makes a big OP_RETURN, which makes a big (and
+      // therefore more expensive) claim transaction.
+      const longFilename = `${'a'.repeat(300)}.txt`
+      await uut.createPinClaimBCH({ cid: CID, filename: longFilename, paymentTxid: PAYMENT_TXID })
+      const longTx = builtTxs[builtTxs.length - 1]
+      const longFee = feeOf(longTx)
+
+      assert.isAbove(longTx.byteLength(), shortTx.byteLength())
+      assert.isAbove(longFee, shortFee)
+      assert.isAbove(longFee, 500, 'long claim fee must be size-derived, not the floor')
+      assert.isAtLeast(longFee, longTx.byteLength())
+      assert.equal(longFee, uut._claimTxFee(longTx.byteLength()))
+    })
+  })
+
   describe('#createPinClaim (deprecated burn path)', () => {
     it('should use the shared claim builder with the proof-of-burn txid', async () => {
       sandbox.stub(wallet, 'getPsfWritePrice').resolves(1)

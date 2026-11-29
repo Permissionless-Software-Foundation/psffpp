@@ -26,6 +26,17 @@ const MIN_CHARGE_BYTES = 100000
 // paid, so the minimum charge is always at least this many satoshis.
 const DUST_SATS = 546
 
+// Mining fee for the Pin Claim TX: 1 sat/byte of the signed transaction size.
+// The size is not known until the OP_RETURN (which carries the filename) and
+// the signature are serialized, so the fee is derived from the built TX.
+const CLAIM_FEE_SATS_PER_BYTE = 1
+
+// Fee floor for the Pin Claim TX, in sats. This is the hard-coded fee this
+// library shipped before the fee was size-derived, so keeping it as a floor
+// guarantees that no claim ever pays less than it used to (regression guard),
+// even for a tiny claim whose 1 sat/byte size comes in under 500 bytes.
+const CLAIM_FEE_FLOOR_SATS = 500
+
 const PSF_HARDCODE_WRITE_PRICE = 0.03570889
 const WRITE_PRICE_ADDR = 'bitcoincash:qrwe6kxhvu47ve6jvgrf2d93w0q38av7s5xm9xfehr'
 const PSF_HARDCODE_WRITE_PRICE_HISTORY = [
@@ -60,6 +71,8 @@ class PSFFPP {
     // Bind the this object to all subfunctions in this class
     this._initPs009 = this._initPs009.bind(this)
     this._buildClaimScript = this._buildClaimScript.bind(this)
+    this._claimTxFee = this._claimTxFee.bind(this)
+    this._buildAndSignClaimTx = this._buildAndSignClaimTx.bind(this)
     this._broadcastClaim = this._broadcastClaim.bind(this)
     this.createPinClaim = this.createPinClaim.bind(this)
     this.createPinClaimBCH = this.createPinClaimBCH.bind(this)
@@ -129,39 +142,37 @@ class PSFFPP {
     return data
   }
 
-  // Build, sign, and broadcast a Pin Claim transaction that carries the claim
-  // OP_RETURN for the given payment txid.
-  //
-  // This helper takes control of the wallet: it spends the biggest BCH UTXO of
-  // the wallet and sends the remainder back to the wallet address. It returns
-  // the claim txid. It does no pricing, and it does not move any tokens.
-  async _broadcastClaim (inObj = {}) {
-    const { paymentTxid, cid, filename } = inObj
+  // Given the serialized size of the signed claim TX in bytes, return the
+  // mining fee in sats: 1 sat/byte, never less than CLAIM_FEE_FLOOR_SATS.
+  // Exposed as a method so the fee rule can be unit tested directly.
+  _claimTxFee (txSizeBytes) {
+    if (typeof txSizeBytes !== 'number' || !Number.isFinite(txSizeBytes) || txSizeBytes < 0) {
+      throw new Error('_claimTxFee() txSizeBytes must be a finite number >= 0')
+    }
 
-    // Build the claim OP_RETURN. Input validation happens in _buildClaimScript().
-    const data = this._buildClaimScript({ paymentTxid, cid, filename })
+    return Math.max(
+      Math.ceil(txSizeBytes * CLAIM_FEE_SATS_PER_BYTE),
+      CLAIM_FEE_FLOOR_SATS
+    )
+  }
+
+  // Build and sign the claim TX with the given mining fee, and return the built
+  // transaction. The TX structure is fixed (one input, OP_RETURN + change);
+  // only the change output value depends on the fee. Split out of
+  // _broadcastClaim() so the signed size can be measured and the fee re-applied.
+  _buildAndSignClaimTx (inObj = {}) {
+    const { utxo, data, addr, wif, fee } = inObj
 
     const bchjs = this.bchjs
-    const addr = this.wallet.walletInfo.address
-    const wif = this.wallet.walletInfo.privateKey
-
-    // Get a UTXO to spend to generate the pin claim TX.
-    let utxos = await this.wallet.getUtxos()
-    utxos = utxos.bchUtxos
-    const utxo = bchjs.Utxo.findBiggestUtxo(utxos)
-
-    // instance of transaction builder
-    const transactionBuilder = new bchjs.TransactionBuilder()
-
     const originalAmount = utxo.value
     const vout = utxo.tx_pos
     const txid = utxo.tx_hash
 
+    // instance of transaction builder
+    const transactionBuilder = new bchjs.TransactionBuilder()
+
     // add input with txid and index of vout
     transactionBuilder.addInput(txid, vout)
-
-    // TODO: Compute the 1 sat/byte fee.
-    const fee = 500
 
     // Add the OP_RETURN output.
     transactionBuilder.addOutput(data, 0)
@@ -183,7 +194,46 @@ class PSFFPP {
     )
 
     // build tx
-    const tx = transactionBuilder.build()
+    return transactionBuilder.build()
+  }
+
+  // Build, sign, and broadcast a Pin Claim transaction that carries the claim
+  // OP_RETURN for the given payment txid.
+  //
+  // This helper takes control of the wallet: it spends the biggest BCH UTXO of
+  // the wallet and sends the remainder back to the wallet address. It returns
+  // the claim txid. It does no pricing, and it does not move any tokens.
+  async _broadcastClaim (inObj = {}) {
+    const { paymentTxid, cid, filename } = inObj
+
+    // Build the claim OP_RETURN. Input validation happens in _buildClaimScript().
+    const data = this._buildClaimScript({ paymentTxid, cid, filename })
+
+    const bchjs = this.bchjs
+    const addr = this.wallet.walletInfo.address
+    const wif = this.wallet.walletInfo.privateKey
+
+    // Get a UTXO to spend to generate the pin claim TX.
+    let utxos = await this.wallet.getUtxos()
+    utxos = utxos.bchUtxos
+    const utxo = bchjs.Utxo.findBiggestUtxo(utxos)
+
+    // Derive the fee from the actual size of the signed TX, at 1 sat/byte. The
+    // size depends on the OP_RETURN (i.e. the filename length) and the DER
+    // signature, so it is measured from a first build with the floor fee and
+    // then re-applied. Signing is deterministic (RFC 6979), so the size is
+    // stable and two passes are enough; the loop is only a safety net for the
+    // 1-2 byte DER variance. The fee only ever grows, and the loop only exits
+    // once the TX that would be broadcast already covers 1 sat/byte.
+    let fee = CLAIM_FEE_FLOOR_SATS
+    let tx
+    for (let i = 0; i < 3; i++) {
+      tx = this._buildAndSignClaimTx({ utxo, data, addr, wif, fee })
+
+      const measuredFee = this._claimTxFee(tx.byteLength())
+      if (measuredFee <= fee) break
+      fee = measuredFee
+    }
 
     // output rawhex
     const hex = tx.toHex().toString()
