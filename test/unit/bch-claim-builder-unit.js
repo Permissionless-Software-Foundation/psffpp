@@ -169,6 +169,237 @@ describe('#BCH-claim-builder', () => {
     })
   })
 
+  describe('#constructor feeRateSatPerByte', () => {
+    it('should default to 1 sat/byte (today\'s behaviour)', () => {
+      assert.equal(uut.feeRateSatPerByte, 1)
+
+      // Regression guard: default construction keeps the 1 sat/byte rule and
+      // the 500-sat floor.
+      assert.equal(uut._claimTxFee(1234), 1234)
+      assert.equal(uut._claimTxFee(100), 500)
+    })
+
+    it('should accept an operator-configured fee rate', () => {
+      uut = new PSFFPP({ wallet, feeRateSatPerByte: 3.5 })
+
+      assert.equal(uut.feeRateSatPerByte, 3.5)
+      assert.equal(uut._claimTxFee(1234), 4319)
+      assert.equal(uut._claimTxFee(100), 500)
+    })
+
+    it('should accept a zero rate, but the 500-sat floor still applies', () => {
+      // A rate of 0 is a valid (finite, non-negative) configuration: it means
+      // "do not scale with size". The floor keeps the claim relayable, so this
+      // can never produce an unsafe (unrelayable) transaction.
+      uut = new PSFFPP({ wallet, feeRateSatPerByte: 0 })
+
+      assert.equal(uut.feeRateSatPerByte, 0)
+      assert.equal(uut._claimTxFee(100000), 500)
+    })
+
+    it('should throw on an unusable fee rate', () => {
+      const badRates = ['3', -1, -0.5, NaN, Infinity, -Infinity, null]
+
+      for (const feeRateSatPerByte of badRates) {
+        try {
+          uut = new PSFFPP({ wallet, feeRateSatPerByte })
+
+          assert.fail(`Unexpected code path for rate: ${feeRateSatPerByte}`)
+        } catch (err) {
+          assert.include(err.message, 'feeRateSatPerByte must be a finite number >= 0')
+        }
+      }
+    })
+  })
+
+  describe('#_claimTxFee', () => {
+    it('should apply the 500-sat fee floor to small transactions', () => {
+      // The pre-existing hard-coded fee (500 sats) is the floor, so this change
+      // can never make a claim cheaper than it used to be.
+      assert.equal(uut._claimTxFee(0), 500)
+      assert.equal(uut._claimTxFee(250), 500)
+      assert.equal(uut._claimTxFee(500), 500)
+    })
+
+    it('should charge 1 sat/byte above the floor', () => {
+      assert.equal(uut._claimTxFee(501), 501)
+      assert.equal(uut._claimTxFee(1234), 1234)
+      assert.equal(uut._claimTxFee(2000), 2000)
+    })
+
+    it('should round up a fractional size', () => {
+      assert.equal(uut._claimTxFee(1234.2), 1235)
+    })
+
+    it('should charge 2 sat/byte above the floor, and the floor below it', () => {
+      // Above the floor: size × rate.
+      assert.equal(uut._claimTxFee(501, 2), 1002)
+      assert.equal(uut._claimTxFee(1234, 2), 2468)
+
+      // Below the floor: ceil(250 × 2) = 500, exactly the floor.
+      assert.equal(uut._claimTxFee(250, 2), 500)
+      assert.equal(uut._claimTxFee(100, 2), 500)
+    })
+
+    it('should charge 3 sat/byte above the floor, and the floor below it', () => {
+      // Above the floor: size × rate.
+      assert.equal(uut._claimTxFee(501, 3), 1503)
+      assert.equal(uut._claimTxFee(1234, 3), 3702)
+
+      // Below the floor: ceil(100 × 3) = 300, lifted to the 500-sat floor.
+      assert.equal(uut._claimTxFee(100, 3), 500)
+      assert.equal(uut._claimTxFee(166, 3), 500)
+      // 167 × 3 = 501, the first size that clears the floor at 3 sat/byte.
+      assert.equal(uut._claimTxFee(167, 3), 501)
+    })
+
+    it('should support a fractional rate', () => {
+      assert.equal(uut._claimTxFee(1000, 3.5), 3500)
+      assert.equal(uut._claimTxFee(1000, 0.5), 500)
+      assert.equal(uut._claimTxFee(1001, 0.5), 501)
+    })
+
+    it('should default the rate to the configured feeRateSatPerByte', () => {
+      uut = new PSFFPP({ wallet, feeRateSatPerByte: 4 })
+
+      assert.equal(uut._claimTxFee(600), 2400)
+    })
+
+    it('should throw on an unusable size', () => {
+      try {
+        uut._claimTxFee('500')
+
+        assert.fail('Unexpected code path')
+      } catch (err) {
+        assert.include(err.message, 'txSizeBytes must be a finite number')
+      }
+    })
+
+    it('should throw on an unusable rate parameter', () => {
+      const badRates = ['3', -1, NaN, Infinity, null]
+
+      for (const rate of badRates) {
+        try {
+          uut._claimTxFee(500, rate)
+
+          assert.fail(`Unexpected code path for rate: ${rate}`)
+        } catch (err) {
+          assert.include(err.message, 'rate must be a finite number >= 0')
+        }
+      }
+    })
+  })
+
+  describe('#_broadcastClaim fee', () => {
+    const UTXO_VALUE = 100000
+
+    // Record every TX built by _broadcastClaim(), so the fee can be read off
+    // the broadcast transaction (change value = utxo value - fee) without any
+    // network calls. Each build is a real signed transaction.
+    const recordBuiltTxs = () => {
+      const RealTransactionBuilder = wallet.bchjs.TransactionBuilder
+      const builtTxs = []
+
+      class RecordingTransactionBuilder extends RealTransactionBuilder {
+        build () {
+          const tx = super.build()
+          builtTxs.push(tx)
+          return tx
+        }
+      }
+
+      wallet.bchjs.TransactionBuilder = RecordingTransactionBuilder
+
+      return builtTxs
+    }
+
+    const feeOf = (tx) => UTXO_VALUE - tx.outs[1].value
+
+    it('should derive the fee from the signed TX size at 1 sat/byte', async () => {
+      const builtTxs = recordBuiltTxs()
+
+      await uut.createPinClaimBCH({ cid: CID, filename: FILENAME, paymentTxid: PAYMENT_TXID })
+
+      // The last build is the one whose hex was broadcast.
+      const tx = builtTxs[builtTxs.length - 1]
+      const fee = feeOf(tx)
+
+      assert.isAtLeast(fee, tx.byteLength(), 'fee must cover at least 1 sat/byte')
+      assert.isAtLeast(fee, 500, 'fee must never drop below the old hard-coded fee')
+
+      // A short filename keeps the claim under 500 bytes, so the floor applies.
+      assert.equal(fee, uut._claimTxFee(tx.byteLength()))
+      assert.equal(fee, 500)
+    })
+
+    it('should charge a bigger fee for a long filename', async () => {
+      const builtTxs = recordBuiltTxs()
+
+      await uut.createPinClaimBCH({ cid: CID, filename: FILENAME, paymentTxid: PAYMENT_TXID })
+      const shortTx = builtTxs[builtTxs.length - 1]
+      const shortFee = feeOf(shortTx)
+
+      builtTxs.length = 0
+
+      // A long filename makes a big OP_RETURN, which makes a big (and
+      // therefore more expensive) claim transaction.
+      const longFilename = `${'a'.repeat(300)}.txt`
+      await uut.createPinClaimBCH({ cid: CID, filename: longFilename, paymentTxid: PAYMENT_TXID })
+      const longTx = builtTxs[builtTxs.length - 1]
+      const longFee = feeOf(longTx)
+
+      assert.isAbove(longTx.byteLength(), shortTx.byteLength())
+      assert.isAbove(longFee, shortFee)
+      assert.isAbove(longFee, 500, 'long claim fee must be size-derived, not the floor')
+      assert.isAtLeast(longFee, longTx.byteLength())
+      assert.equal(longFee, uut._claimTxFee(longTx.byteLength()))
+    })
+
+    it('should converge on a covering fee at a higher rate (3 sat/byte, long filename)', async () => {
+      const rate = 3
+      uut = new PSFFPP({ wallet, feeRateSatPerByte: rate })
+      const builtTxs = recordBuiltTxs()
+
+      // A long filename makes a ~600-byte claim, so size × rate is well above
+      // the 500-sat floor and the two-pass fee loop has to grow the fee.
+      const longFilename = `${'a'.repeat(300)}.txt`
+      await uut.createPinClaimBCH({ cid: CID, filename: longFilename, paymentTxid: PAYMENT_TXID })
+
+      const tx = builtTxs[builtTxs.length - 1]
+      const fee = feeOf(tx)
+
+      // Convergence: the loop must exit (≤3 builds) with a fee that covers the
+      // configured rate on the TX that is actually broadcast.
+      assert.isAtMost(builtTxs.length, 3, 'fee loop must converge within 3 builds')
+      assert.isAbove(fee, 500, 'long claim fee must be size-derived, not the floor')
+      assert.isAtLeast(fee, Math.ceil(tx.byteLength() * rate), 'fee must cover 3 sat/byte')
+      assert.equal(fee, uut._claimTxFee(tx.byteLength(), rate))
+    })
+
+    it('should apply a custom fee rate to the built and signed TX', async () => {
+      const rate = 3.5
+      uut = new PSFFPP({ wallet, feeRateSatPerByte: rate })
+      const builtTxs = recordBuiltTxs()
+
+      // 298-char filename: long enough that 3.5 sat/byte dominates the floor,
+      // and a length where the DER signature size stays stable between passes,
+      // so the fee settles exactly on size × rate.
+      const longFilename = `${'a'.repeat(298)}.txt`
+      await uut.createPinClaimBCH({ cid: CID, filename: longFilename, paymentTxid: PAYMENT_TXID })
+
+      const tx = builtTxs[builtTxs.length - 1]
+      const fee = feeOf(tx)
+      const expectedFee = Math.max(Math.ceil(tx.byteLength() * rate), 500)
+
+      assert.equal(fee, expectedFee)
+      assert.equal(fee, uut._claimTxFee(tx.byteLength(), rate))
+      // The change output reflects the higher fee: utxo value - fee.
+      assert.equal(tx.outs[1].value, UTXO_VALUE - fee)
+      // It is materially more than the default 1 sat/byte would charge.
+      assert.isAbove(fee, uut._claimTxFee(tx.byteLength(), 1))
+    })
+  })
+
   describe('#createPinClaim (deprecated burn path)', () => {
     it('should use the shared claim builder with the proof-of-burn txid', async () => {
       sandbox.stub(wallet, 'getPsfWritePrice').resolves(1)
