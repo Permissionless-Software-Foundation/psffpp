@@ -2,7 +2,7 @@
 
 PSFFPP = [Permissionless Software Foundation](https://psfoundation.info) [File Pinning Protocol](https://psffpp.com).
 
-This is an npm library for node.js. It implements the [PS010 specification for the PSF File Pinning Protocol](https://github.com/Permissionless-Software-Foundation/specifications/blob/master/ps009-multisig-approval.md). Version 2 of the protocol (PS010 v2.0.0) pays for pins in BCH, not PSF tokens. The main consumers of this library is:
+This is an npm library for node.js. It implements the [PS010 specification for the PSF File Pinning Protocol](https://github.com/Permissionless-Software-Foundation/specifications/blob/master/ps010-file-pinning-protocol.md). Version 2 of the protocol (PS010 v2.0.0) pays for pins in BCH satoshis; the PSF-token burn path of v1 is retired. The main consumers of this library is:
 
 - [ipfs-file-pin-service](https://github.com/Permissionless-Software-Foundation/ipfs-file-pin-service) uses it to verify Pin Claims before pinning the files.
 - [psf-bch-wallet](https://github.com/Permissionless-Software-Foundation/psf-bch-wallet) is a command-line UI that uses this library to add files to the network.
@@ -61,33 +61,33 @@ invalid rate (a string, a negative number, `NaN`, or `Infinity`) throws at
 construction instead of silently quoting a bad fee. A rate of `0` is accepted,
 but the 500-sat floor still applies, so it can not produce an unrelayable claim.
 
-## Get the Write Price (PSF token burn — DEPRECATED)
+## Payment flow (PS010 v2.0.0)
 
-**Deprecated:** PSF-token pricing is not used by PS010 v2.0.0. See
-"Quote the required sats" below for the BCH fee schedule.
+Pins are paid in BCH satoshis. The PSF-token proof-of-burn of PS010 v1 is
+retired: a current pin service accepts only BCH payments, and a claim that
+points at a token-burn transaction is rejected.
 
-Retrieve the current cost-per-megabyte in PSF tokens, for writing data to the network.
+1. `GET {pinService}/ipfs/payment-address` returns the operator's current
+   `{ address, satsPerMb }` — the BCH payout address and the price in satoshis
+   per megabyte (per year).
+2. `requiredSatsBCH({ fileSizeBytes, satsPerMb })` returns the exact number of
+   sats to pay. See "Quote the required sats" below.
+3. Send that many sats to `address` in an ordinary BCH transaction.
+4. Call `createPinClaimBCH()` with that transaction's id as `paymentTxid`.
 
-*Note: The minimum cost is 1MB, even if you upload a file smaller than that to the file pinning network.*
+The pin service validates the payment itself, not this library. It decodes the
+payout address and each payment output to their CashAddr locking payload
+(`P2PKH:<hash>` / `P2SH:<hash>`) before comparing, so the same address in another
+encoding still matches. Both the payout address and the rate are operator
+configured on the pin service (`PAYOUT_ADDRESS` and `SATS_PER_MB`); neither is
+hard-coded in this library.
 
-```javascript
-const writePrice = await psffpp.getMcWritePrice()
-console.log(writePrice)
+## Create a Pin Claim with a BCH payment
 
-/*
-  0.08335233
-*/
-```
-
-## Create a Pin Claim with a BCH payment (PS010 v2.0.0)
-
-PS010 v2.0.0 replaces the PSF-token proof-of-burn with a plain BCH payment: the
-user sends the required satoshis to the pin-service payout address, then a Pin
-Claim is published with that **payment txid** in field 2 of the OP_RETURN
-(claim format unchanged). The pin-service validates the payment; this library
-does not price or validate anything.
-
-`createPinClaimBCH()` builds, signs, and broadcasts only the claim transaction:
+`createPinClaimBCH()` builds, signs, and broadcasts only the claim transaction.
+The user has already sent the required sats to the pin-service payout address,
+and that **payment txid** goes in field 2 of the OP_RETURN (claim format
+unchanged). This library does not price or validate the payment.
 
 ```javascript
 const { paymentTxid, claimTxid } = await psffpp.createPinClaimBCH({
@@ -103,8 +103,8 @@ The claim OP_RETURN is unchanged from PS010 §5:
 6a04 00510000 | 20 <32B payment txid> | <len cid> <cid> | <len filename> <filename>
 ```
 
-Both this path and the deprecated burn path go through the same internal
-`_buildClaimScript()` helper, so the two can not diverge.
+Every claim broadcast by this library is built by the same internal
+`_buildClaimScript()` helper, so the wire format can not drift.
 
 ## Quote the required sats
 
@@ -134,55 +134,20 @@ inside this helper: do not re-derive one in client code.
 library. Until that library ships, this export is the client-side copy of the
 same definition.*
 
-## Create a Pin Claim (PSF token burn) — DEPRECATED
+## Legacy (read-only) API
 
-**Deprecated:** PS010 v2.0.0 removes PSF-token proof-of-burn as a payment method
-(spec §8.2). Use `createPinClaimBCH()` instead. `createPinClaim()` and the PS009
-write-price helpers (`getMcWritePrice()`, `getWritePriceHistory()`) are retained
-only until they are deleted in M5.
+These methods are PS009 / PS010 v1 leftovers. They are kept for backward
+compatibility with historical data and are not part of the v2.0.0 payment path.
+Do not use them for new pins: a current pin service rejects burn-based claims.
 
-Files are pinned in a two-step process:
-1. Upload the file to the [IPFS](https://ipfs.io) network, which returns a [CID](https://docs.ipfs.tech/concepts/content-addressing/).
-2. A Pin Claim is generated on the BCH blockchain using the IPFS CID.
+| Method | Legacy behaviour |
+| --- | --- |
+| `createPinClaim()` | Burned PSF tokens, then published a claim pointing at the burn txid (`pobTxid`). |
+| `getMcWritePrice()` | Read the PSF Minting Council write price, in PSF tokens per MB. |
+| `getWritePriceHistory()` | Read the history of that token-denominated write price. |
 
-Generating a Pin Claim is also a two-step process:
-1. Calculate the cost of pinning the file (in PSF tokens), then burn that amount to generate a Proof-of-Burn (proof of payment). This is a transaction on the blockchain. and is returned as `pobTxid`.
-2. Generate a Pin Claim transaction that includes the `pobTxid`, the CID, and the filename. This is a second transaction on the blockchain, and is returned as `claimTxid`.
-
-A Pin Claim can be generated with this library:
-
-```javascript
-const pinObj = {
-  cid: 'bafkreih7eeixbkyvabqdde4g5mdourjidxpsgf6bgz6f7ouxqr24stg6f4',
-  filename: 'test.txt',
-  fileSizeInMegabytes: 0.1
-}
-
-const {pobTxid, claimTxid} = await psffpp.createPinClaim(pinObj)
-console.log('pobTxid: ', pobTxid)
-console.log('claimTxid: ', claimTxid)
-
-/*
-pobTxid: f1ff81aaac7f755875306e31c9137b2bb010587feffeb4c7d42b462ef08db0df
-claimTxid: db338fdb7edc6ce6685c9897a9d9fd6f0e26d194bf12e1c87470b7dc2103a3e3
-*/
-```
-
-## Get Write Price History (PSF token burn — DEPRECATED)
-
-The write price changs over time. This function returns an array of objects, where each object returns the price change and the block height the change went into effect.
-
-```javascript
-const writeHistory = await psffpp.getWritePriceHistory()
-console.log(writeHistory)
-
-/*
-[
-  { writePrice: 0.03570889, height: 893165 },
-  { writePrice: 0.08335233, height: 780917 }
-]
-*/
-```
+Use `createPinClaimBCH()` and `requiredSatsBCH()` instead. These methods will be
+deleted in M5; this section will be removed with them.
 
 # License
 [MIT](LICENSE.md)
