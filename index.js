@@ -17,14 +17,9 @@ const CLAIM_LOKAD = '00510000'
 // Bytes in a megabyte, per PS010 §3 (decimal MB, not MiB).
 const BYTES_PER_MB = 1000000
 
-// The locked minimum charge, expressed in bytes: 100 KB (PS010 §3).
-const MIN_CHARGE_BYTES = 100000
-
-// BCH standard dust limit. An output below this value is uneconomical to
-// spend and relaying nodes refuse to broadcast it ("dust" rejection). A
-// pricing floor below the dust limit would quote amounts that could never be
-// paid, so the minimum charge is always at least this many satoshis.
-const DUST_SATS = 546
+// Flat minimum payment in sats (PS010 §3.3, amended 2026-12-24). Replaces the
+// old 100 KB minimum charge and subsumes the 546-sat BCH dust bound.
+const MIN_PAYMENT_SATS = 4000
 
 // Default mining fee rate for the Pin Claim TX: 1 sat/byte of the signed
 // transaction size. The size is not known until the OP_RETURN (which carries
@@ -595,19 +590,16 @@ class PSFFPP {
   }
 }
 
-// Fee schedule math for PS010 v2.0.0 (BCH payment model).
+// Fee schedule math for PS010 (BCH payment model, amended 2026-12-24).
 //
 //   requiredSatsBCH({ fileSizeBytes, satsPerMb }) =
 //       max( ceil( fileSizeBytes / 1e6 * satsPerMb ),
-//            ceil( 0.1 * satsPerMb ),
-//            546 )
+//            4000 )
 //
-// The second term is the locked 100 KB minimum charge (PS010 §3). The floor is a
-// pricing rule that lives inside this helper; callers MUST NOT re-derive a floor
-// of their own. The third term dust-bounds the floor: a quote below the BCH dust
-// limit (546 sats) can never be paid, because the broadcast node rejects it.
-// Operators who set satsPerMb low enough that the 100 KB charge sits under the
-// dust limit still get a spendable quote.
+// The second term is the flat 4,000-sat minimum payment (PS010 §3.3). It
+// replaces the old 100 KB minimum charge (ceil(0.1 * satsPerMb)) and subsumes
+// the 546-sat BCH dust bound. The floor is a pricing rule that lives inside
+// this helper; callers MUST NOT re-derive a floor of their own.
 //
 // NOTE: PS010 §3 defines this function once, in the shared psffpp-payments
 // library, and has both the announcer and the pin-service import it from there.
@@ -631,15 +623,9 @@ export function requiredSatsBCH (inObj = {}) {
   // ceil to 201 and overcharge a file that is exactly 100 KB).
   const meteredSats = Math.ceil((fileSizeBytes * satsPerMb) / BYTES_PER_MB)
 
-  // 100 KB minimum charge. Same trick: satsPerMb / 10, not 0.1 * satsPerMb.
-  // The floor is additionally bounded below by the dust limit, so that a
-  // low satsPerMb can never produce an unpayable quote.
-  const floorSats = Math.max(
-    Math.ceil(satsPerMb / (BYTES_PER_MB / MIN_CHARGE_BYTES)),
-    DUST_SATS
-  )
-
-  return Math.max(meteredSats, floorSats)
+  // Flat 4,000-sat minimum payment (subsumes the 546-sat dust bound and
+  // replaces the old 100 KB minimum charge).
+  return Math.max(meteredSats, MIN_PAYMENT_SATS)
 }
 
 // Also expose the fee-schedule helper as a static property of the class, so
