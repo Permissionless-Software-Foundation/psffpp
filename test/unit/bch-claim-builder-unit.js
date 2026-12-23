@@ -6,7 +6,7 @@
   - createPinClaimBCH(): builds + broadcasts a claim that references a BCH
     payment txid. No pricing, no token logic.
   - requiredSatsBCH(): the client-side copy of the pinned pin-service fee
-    schedule (PS010 §3), including the locked 100 KB floor.
+    schedule (PS010 §3), including the flat 4,000-sat minimum payment.
 */
 
 import { assert } from 'chai'
@@ -427,74 +427,72 @@ describe('#BCH-claim-builder', () => {
   })
 
   describe('#requiredSatsBCH', () => {
-    it('should charge the dust-bounded floor for small files', () => {
-      // 50 KB with a 2000 sats/MB rate → 100 KB floor of ceil(0.1 * 2000) = 200,
-      // bounded below by the 546-sat dust limit.
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 50000, satsPerMb: 2000 }), 546)
+    it('should charge the flat 4,000-sat minimum for small files', () => {
+      // 50 KB at 2000 sats/MB: metered 100; minimum 4000.
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 50000, satsPerMb: 2000 }), 4000)
     })
 
-    it('should charge the dust-bounded floor for an empty file', () => {
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 0, satsPerMb: 2000 }), 546)
+    it('should charge the flat 4,000-sat minimum for an empty file', () => {
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 0, satsPerMb: 2000 }), 4000)
     })
 
-    it('should charge the dust-bounded floor at exactly 100 KB, without floating point drift', () => {
-      // 100000 / 1e6 * 2000 = 200.00000000000003 in IEEE 754, which would ceil
-      // to 201 if the naive formula were used. The floor must be met exactly,
-      // and it must not fall below the dust limit.
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 100000, satsPerMb: 2000 }), 546)
+    it('should charge the flat 4,000-sat minimum for a 1-byte file', () => {
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 1, satsPerMb: 2000 }), 4000)
     })
 
-    it('should not let a high satsPerMb sink below its own 100 KB floor', () => {
-      // At 6000 sats/MB the 100 KB floor (600) already exceeds the dust limit,
-      // so the floor rule wins.
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 50000, satsPerMb: 6000 }), 600)
+    it('should charge the flat 4,000-sat minimum for a 90 KB file', () => {
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 90000, satsPerMb: 2000 }), 4000)
     })
 
-    it('should meter files above the dust threshold', () => {
-      // 300 KB at 2000 sats/MB = 600 sats, above the 546-sat dust floor.
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 300000, satsPerMb: 2000 }), 600)
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 1000000, satsPerMb: 2000 }), 2000)
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 2500000, satsPerMb: 2000 }), 5000)
+    it('should charge the flat 4,000-sat minimum at exactly 100 KB, without floating point drift', () => {
+      // 100000 / 1e6 * 5700 = 570 in exact arithmetic; the minimum lifts it.
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 100000, satsPerMb: 5700 }), 4000)
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 100000, satsPerMb: 2000 }), 4000)
     })
 
-    it('should cross from the dust floor into metered pricing at 546 sats', () => {
-      // At 2000 sats/MB, metered amount reaches 546 sats at 273,000 bytes.
-      // 273,000 bytes = 546 sats, equal to the dust floor.
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 273000, satsPerMb: 2000 }), 546)
-      // 273,001 bytes = 546.002 sats → 547, above the floor.
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 273001, satsPerMb: 2000 }), 547)
+    it('should charge the flat 4,000-sat minimum when the metered charge is below it (high rate, tiny file)', () => {
+      // 100 KB at 10000 sats/MB: metered 1000; minimum 4000.
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 100000, satsPerMb: 10000 }), 4000)
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 1, satsPerMb: 10000 }), 4000)
     })
 
-    it('should floor the current PSFFPP production rate at the dust limit', () => {
-      // The production rate of 5084 sats/MB gives a 100 KB floor of 509 sats,
-      // which is below the dust limit — the dust bound must lift it to 546.
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 100000, satsPerMb: 5084 }), 546)
-      // Small files below ~107 KB stay at the dust floor.
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 1000, satsPerMb: 5084 }), 546)
+    it('should charge the flat 4,000-sat minimum for a very small non-zero rate', () => {
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 1, satsPerMb: 1 }), 4000)
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 100000, satsPerMb: 1 }), 4000)
     })
 
-    it('should round up metered amounts above the dust floor', () => {
-      // 100001 bytes at 6000 sats/MB = 600.006 sats → 601 (above the 546 dust floor).
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 100001, satsPerMb: 6000 }), 601)
-      // 123456 bytes at 7000 sats/MB = 864.192 sats → 865.
-      assert.equal(requiredSatsBCH({ fileSizeBytes: 123456, satsPerMb: 7000 }), 865)
+    it('should meter files above the 4,000-sat floor at 5700 sats/MB', () => {
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 1000000, satsPerMb: 5700 }), 5700)
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 2000000, satsPerMb: 5700 }), 11400)
+    })
+
+    it('should cross from the 4,000-sat floor into metered pricing at 4,000 sats', () => {
+      // At 2000 sats/MB, metered amount reaches 4000 sats at 2,000,000 bytes.
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 2000000, satsPerMb: 2000 }), 4000)
+      // 2,000,001 bytes = 4000.002 sats -> 4001, above the floor.
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 2000001, satsPerMb: 2000 }), 4001)
+    })
+
+    it('should round up metered amounts above the 4,000-sat floor', () => {
+      // 1,000,001 bytes at 5700 sats/MB = 5700.0057 sats -> 5701.
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 1000001, satsPerMb: 5700 }), 5701)
+      // 2,000,001 bytes at 2000 sats/MB = 4000.002 sats -> 4001.
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 2000001, satsPerMb: 2000 }), 4001)
     })
 
     it('should match the pinned pin-service formula', () => {
-      // Parity check against the definition in PS010 §3, as implemented by
-      // ipfs-file-pin-service src/use-cases/required-sats.js. Integer
-      // multiplication first, so the two copies cannot drift. Both copies
-      // dust-bound the floor at 546.
-      const sizes = [0, 1, 1000, 50000, 99999, 100000, 100001, 150000, 999999, 1000000, 12345678]
-      const rates = [1, 100, 2000, 2500, 100000]
-      const DUST_SATS = 546
+      // Parity check against the definition in PS010 §3.3. Integer
+      // multiplication first, so the two copies cannot drift. Both copies apply
+      // the flat 4,000-sat minimum payment.
+      const sizes = [0, 1, 1000, 50000, 99999, 100000, 100001, 150000, 999999, 1000000, 2000000, 12345678]
+      const rates = [1, 100, 2000, 2500, 5700, 100000]
+      const MIN_PAYMENT_SATS = 4000
 
       for (const satsPerMb of rates) {
         for (const fileSizeBytes of sizes) {
           const expected = Math.max(
             Math.ceil((fileSizeBytes * satsPerMb) / 1000000),
-            Math.ceil(satsPerMb / 10),
-            DUST_SATS
+            MIN_PAYMENT_SATS
           )
 
           assert.equal(

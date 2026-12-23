@@ -117,18 +117,17 @@ const satsRequired = requiredSatsBCH({
   fileSizeBytes: 100000,
   satsPerMb: 2000 // from GET {pinService}/ipfs/payment-address
 })
-console.log(satsRequired) // 546
+console.log(satsRequired) // 4000
 ```
 
     requiredSatsBCH({ fileSizeBytes, satsPerMb }) =
         max( ceil( fileSizeBytes / 1e6 * satsPerMb ),
-             ceil( 0.1 * satsPerMb ),
-             546 )
+             4000 )
 
-The second term is the locked 100 KB minimum charge. The third term is the BCH
-dust floor (546 sats): an output below the dust limit can not be relayed, so a
-quote is never allowed to fall under it. Both floors are pricing rules that live
-inside this helper: do not re-derive one in client code.
+The second term is the flat 4,000-sat minimum payment (PS010 §3.3, amended
+2026-12-24). It replaces the old 100 KB minimum charge and subsumes the 546-sat
+BCH dust bound. The floor is a pricing rule that lives inside this helper: do
+not re-derive one in client code.
 
 *Note: PS010 §3 defines this function once, in the shared `psffpp-payments`
 library. Until that library ships, this export is the client-side copy of the
