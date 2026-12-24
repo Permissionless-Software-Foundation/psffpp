@@ -13,7 +13,7 @@ import { assert } from 'chai'
 import sinon from 'sinon'
 
 // Local libraries
-import PSFFPP, { requiredSatsBCH } from '../../index.js'
+import PSFFPP, { MIN_PAYMENT_SATS, requiredSatsBCH } from '../../index.js'
 import { MockBchWallet } from '../mocks/wallet.js'
 
 // A 32-byte payment txid, in the byte order it is written to the chain.
@@ -461,6 +461,16 @@ describe('#BCH-claim-builder', () => {
       assert.equal(requiredSatsBCH({ fileSizeBytes: 100000, satsPerMb: 1 }), 4000)
     })
 
+    it('should accept a zero rate and charge the flat 4,000-sat floor', () => {
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 0, satsPerMb: 0 }), 4000)
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 1000000, satsPerMb: 0 }), 4000)
+      assert.equal(requiredSatsBCH({ fileSizeBytes: 100000000, satsPerMb: 0 }), 4000)
+    })
+
+    it('should export MIN_PAYMENT_SATS as 4000', () => {
+      assert.equal(MIN_PAYMENT_SATS, 4000)
+    })
+
     it('should meter files above the 4,000-sat floor at 5700 sats/MB', () => {
       assert.equal(requiredSatsBCH({ fileSizeBytes: 1000000, satsPerMb: 5700 }), 5700)
       assert.equal(requiredSatsBCH({ fileSizeBytes: 2000000, satsPerMb: 5700 }), 11400)
@@ -515,12 +525,16 @@ describe('#BCH-claim-builder', () => {
     })
 
     it('should throw on an unusable rate', () => {
-      try {
-        requiredSatsBCH({ fileSizeBytes: 1000, satsPerMb: 0 })
+      const badRates = [-1, -0.01, NaN, Infinity, -Infinity, '2000', undefined]
 
-        assert.fail('Unexpected code path')
-      } catch (err) {
-        assert.include(err.message, 'satsPerMb must be a finite number')
+      for (const satsPerMb of badRates) {
+        try {
+          requiredSatsBCH({ fileSizeBytes: 1000, satsPerMb })
+
+          assert.fail(`Unexpected code path for satsPerMb=${String(satsPerMb)}`)
+        } catch (err) {
+          assert.include(err.message, 'satsPerMb must be a finite number >= 0')
+        }
       }
     })
 

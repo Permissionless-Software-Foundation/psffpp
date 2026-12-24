@@ -19,7 +19,7 @@ const BYTES_PER_MB = 1000000
 
 // Flat minimum payment in sats (PS010 §3.3, amended 2026-12-24). Replaces the
 // old 100 KB minimum charge and subsumes the 546-sat BCH dust bound.
-const MIN_PAYMENT_SATS = 4000
+export const MIN_PAYMENT_SATS = 4000
 
 // Default mining fee rate for the Pin Claim TX: 1 sat/byte of the signed
 // transaction size. The size is not known until the OP_RETURN (which carries
@@ -614,8 +614,8 @@ export function requiredSatsBCH (inObj = {}) {
   if (typeof fileSizeBytes !== 'number' || !Number.isFinite(fileSizeBytes) || fileSizeBytes < 0) {
     throw new Error('requiredSatsBCH() fileSizeBytes must be a finite number >= 0')
   }
-  if (typeof satsPerMb !== 'number' || !Number.isFinite(satsPerMb) || satsPerMb <= 0) {
-    throw new Error('requiredSatsBCH() satsPerMb must be a finite number > 0')
+  if (typeof satsPerMb !== 'number' || !Number.isFinite(satsPerMb) || satsPerMb < 0) {
+    throw new Error('requiredSatsBCH() satsPerMb must be a finite number >= 0')
   }
 
   // Metered charge. Integer multiplication first, to avoid floating point drift

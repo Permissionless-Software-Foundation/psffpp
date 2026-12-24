@@ -127,7 +127,15 @@ console.log(satsRequired) // 4000
 The second term is the flat 4,000-sat minimum payment (PS010 §3.3, amended
 2026-12-24). It replaces the old 100 KB minimum charge and subsumes the 546-sat
 BCH dust bound. The floor is a pricing rule that lives inside this helper: do
-not re-derive one in client code.
+not re-derive one in client code. It is also exported as `MIN_PAYMENT_SATS`
+(4000 sats), so client code can reference the constant directly:
+
+```javascript
+import { MIN_PAYMENT_SATS, requiredSatsBCH } from 'psffpp'
+```
+
+`satsPerMb` must be a finite number >= 0. A rate of `0` is valid (matching the
+normative `psffpp-payments` library) and returns the 4,000-sat floor.
 
 *Note: PS010 §3 defines this function once, in the shared `psffpp-payments`
 library. Until that library ships, this export is the client-side copy of the
